@@ -339,6 +339,120 @@ async fn edit_message(
     .await;
 }
 
+fn random_multipart_boundary() -> String {
+    let mut b = [0u8; 12];
+    let _ = getrandom::fill(&mut b);
+    let mut hex = String::with_capacity(b.len() * 2);
+    for byte in b {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    format!("vicuna-boundary-{hex}")
+}
+
+fn build_discord_image_multipart(
+    boundary: &str,
+    bytes: &[u8],
+    mime: &str,
+    filename: &str,
+    caption: Option<&str>,
+) -> Vec<u8> {
+    let payload_json = match caption.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(c) => json!({ "content": c }).to_string(),
+        None => "{}".to_string(),
+    };
+    let safe_filename: String = filename
+        .chars()
+        .filter(|&c| c != '\r' && c != '\n' && c != '"')
+        .collect();
+    let safe_filename = if safe_filename.is_empty() {
+        "image.png"
+    } else {
+        safe_filename.as_str()
+    };
+    let safe_mime: String = mime.chars().filter(|&c| c != '\r' && c != '\n').collect();
+    let safe_mime = if safe_mime.is_empty() {
+        "image/png"
+    } else {
+        safe_mime.as_str()
+    };
+
+    let mut body = Vec::with_capacity(bytes.len() + payload_json.len() + 256);
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        b"Content-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n",
+    );
+    body.extend_from_slice(payload_json.as_bytes());
+    body.extend_from_slice(b"\r\n");
+
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        format!(
+            "Content-Disposition: form-data; name=\"files[0]\"; filename=\"{safe_filename}\"\r\nContent-Type: {safe_mime}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
+async fn send_image_at(
+    base: &str,
+    token: &str,
+    channel_id: &str,
+    bytes: &[u8],
+    mime: &str,
+    filename: &str,
+    caption: Option<&str>,
+) -> Result<(), String> {
+    let path = format!("/channels/{channel_id}/messages");
+    let url = format!("{}{}", base.trim_end_matches('/'), path);
+    let boundary = random_multipart_boundary();
+    let body = build_discord_image_multipart(&boundary, bytes, mime, filename, caption);
+    let resp = http()
+        .post(&url)
+        .header("Authorization", format!("Bot {token}"))
+        .header(
+            "Content-Type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("discord {path}: {}", e.without_url()))?;
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    let text = resp.text().await.unwrap_or_default();
+    let msg = serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|v| v.get("message").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_else(|| format!("HTTP {status}"));
+    Err(format!("discord {path}: {msg}"))
+}
+
+async fn send_image(
+    token: &str,
+    channel_id: &str,
+    bytes: &[u8],
+    mime: &str,
+    filename: &str,
+    caption: Option<&str>,
+) -> Result<(), String> {
+    send_image_at(
+        &api_base(),
+        token,
+        channel_id,
+        bytes,
+        mime,
+        filename,
+        caption,
+    )
+    .await
+}
+
 async fn ack_interaction_update(
     token: &str,
     interaction_id: &str,
@@ -881,6 +995,43 @@ async fn handle_turn_event(params: &Value) {
                     .collect(),
             );
             send_message(&cfg.token, &channel_id, &format!("❓ {q}{hint}"), btns).await;
+        }
+        "image" => {
+            let Some(data) = params.get("data").and_then(Value::as_str) else {
+                eprintln!("vicuna-plugin-discord: image event missing data for session {sid}");
+                return;
+            };
+            let bytes = match base64::engine::general_purpose::STANDARD.decode(data) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!(
+                        "vicuna-plugin-discord: failed to decode base64 image for session {sid}: {e}"
+                    );
+                    return;
+                }
+            };
+            let mime = params
+                .get("mime")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("image/png");
+            let filename = params
+                .get("filename")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("image.png");
+            let caption = params
+                .get("caption")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Err(e) =
+                send_image(&cfg.token, &channel_id, &bytes, mime, filename, caption).await
+            {
+                eprintln!(
+                    "vicuna-plugin-discord: failed to upload image {filename} to {channel_id}: {e}"
+                );
+            }
         }
         "finished" => {
             let reply = params
@@ -1868,5 +2019,142 @@ mod tests {
         };
         let line = status_line(&state, Instant::now());
         assert!(line.starts_with("⏳ Working… 1m 07s · exec running 9s"));
+    }
+
+    #[test]
+    fn discord_image_multipart_builder() {
+        let png = vec![0x89, b'P', b'N', b'G', 0x00, 0xff, 0x0a, 0x0d];
+        let body = build_discord_image_multipart(
+            "test-bound",
+            &png,
+            "image/png",
+            "plot.png",
+            Some("Rendered chart"),
+        );
+        let prefix = concat!(
+            "--test-bound\r\n",
+            "Content-Disposition: form-data; name=\"payload_json\"\r\n",
+            "Content-Type: application/json\r\n\r\n",
+            "{\"content\":\"Rendered chart\"}\r\n",
+            "--test-bound\r\n",
+            "Content-Disposition: form-data; name=\"files[0]\"; filename=\"plot.png\"\r\n",
+            "Content-Type: image/png\r\n\r\n",
+        );
+        let suffix = "\r\n--test-bound--\r\n";
+        let mut expected = prefix.as_bytes().to_vec();
+        expected.extend_from_slice(&png);
+        expected.extend_from_slice(suffix.as_bytes());
+        assert_eq!(body, expected);
+
+        // Without caption -> payload_json is {}
+        let body_no_caption =
+            build_discord_image_multipart("b2", b"abc", "image/jpeg", "pic.jpg", None);
+        let s = String::from_utf8(body_no_caption).unwrap();
+        assert!(s.contains("\r\n\r\n{}\r\n--b2\r\n"), "{s}");
+        assert!(s.contains("filename=\"pic.jpg\""), "{s}");
+        assert!(
+            s.contains("Content-Type: image/jpeg\r\n\r\nabc\r\n--b2--\r\n"),
+            "{s}"
+        );
+    }
+
+    #[tokio::test]
+    async fn discord_image_upload_mock_http() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(None::<(String, Vec<u8>)>));
+        let cap_srv = captured.clone();
+
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let header_end = loop {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break raw.len();
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                let content_len: usize = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while raw.len() < header_end + content_len {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let body = raw[header_end..(header_end + content_len).min(raw.len())].to_vec();
+                *cap_srv.lock().unwrap() = Some((headers, body));
+
+                let resp_body = r#"{"id":"999"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let img = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+        send_image_at(
+            &format!("http://{addr}"),
+            "test-bot-tok",
+            "123456",
+            &img,
+            "image/png",
+            "shot.png",
+            Some("Snapshot"),
+        )
+        .await
+        .expect("discord image upload should succeed");
+
+        let (headers, body) = captured.lock().unwrap().clone().expect("request received");
+        let first = headers.lines().next().unwrap_or("");
+        assert!(
+            first.starts_with("POST /channels/123456/messages "),
+            "{first}"
+        );
+        assert!(
+            headers
+                .lines()
+                .any(|l| l.eq_ignore_ascii_case("authorization: Bot test-bot-tok")),
+            "{headers}"
+        );
+        let ct = headers
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("content-type")
+                    .then(|| v.trim().to_string())
+            })
+            .unwrap_or_default();
+        assert!(
+            ct.starts_with("multipart/form-data; boundary=vicuna-boundary-"),
+            "{ct}"
+        );
+        assert!(body.windows(img.len()).any(|w| w == img.as_slice()));
+        let body_lossy = String::from_utf8_lossy(&body);
+        assert!(
+            body_lossy.contains("{\"content\":\"Snapshot\"}"),
+            "{body_lossy}"
+        );
+        assert!(body_lossy.contains("filename=\"shot.png\""), "{body_lossy}");
     }
 }

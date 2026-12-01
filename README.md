@@ -4,7 +4,7 @@ Talk to any Vicuna Work session from Discord DMs — with pairing, live progress
 
 ## Install in Vicuna (v0.0.53+)
 
-1. Open **Plugins** in Vicuna and install **Discord** from **Explore** (or enter `anslwy/vicuna-plugin-discord` under **Installed**).
+1. Open **Plugins** in Vicuna and install **Discord** from **Explore** (or enter `vicuna-app/vicuna-plugin-discord` under **Installed**).
 2. Right-click any **Work** session → **Discord**.
 3. Create a bot in the [Discord Developer Portal](https://discord.com/developers/applications) → **Bot** → **Reset Token** and paste the token into Vicuna.
 4. Click the generated **Invite** link to add the bot to a server you're in, then DM `!pair <code>` to your bot.
